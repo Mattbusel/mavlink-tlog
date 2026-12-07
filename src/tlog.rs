@@ -96,6 +96,19 @@ pub(crate) fn try_record<'a>(
     )
 }
 
+/// Ends the input. `cut` holds the stats from the first incomplete frame
+/// since the last record: when it is set, every byte from that frame on is a
+/// truncated tail, not damage.
+pub(crate) fn end_input(stats: &mut ReadStats, cut: &mut Option<ReadStats>, rest: u64) {
+    if let Some(at_cut) = cut.take() {
+        let tail = stats.skipped_bytes - at_cut.skipped_bytes + rest;
+        *stats = at_cut;
+        stats.truncated_tail += tail;
+    } else {
+        stats.truncated_tail += rest;
+    }
+}
+
 pub(crate) fn note_invalid(stats: &mut ReadStats, e: Option<FrameError>) {
     match e {
         Some(FrameError::BadCrc { .. }) | Some(FrameError::PayloadTooLong { .. }) => {
@@ -127,6 +140,11 @@ pub struct TlogSlice<'a> {
     opts: ReadOptions,
     prev_ts: Option<u64>,
     stats: ReadStats,
+    /// Stats at the first incomplete frame since the last record.
+    cut: Option<ReadStats>,
+    /// End of the chain of frames that [`TlogSlice::next_checked`] found to
+    /// line up; 0 when there is none.
+    chain_end: usize,
 }
 
 impl<'a> TlogSlice<'a> {
@@ -143,6 +161,8 @@ impl<'a> TlogSlice<'a> {
             opts,
             prev_ts: None,
             stats: ReadStats::default(),
+            cut: None,
+            chain_end: 0,
         }
     }
 
@@ -157,37 +177,112 @@ impl<'a> TlogSlice<'a> {
     }
 }
 
-impl<'a> Iterator for TlogSlice<'a> {
-    type Item = Record<'a>;
+impl<'a> TlogSlice<'a> {
+    /// The next record, like [`Iterator::next`], with one difference: a
+    /// frame that fails its checksum ([`FrameError::BadCrc`]) or is longer
+    /// than its message allows ([`FrameError::PayloadTooLong`]) is returned
+    /// with that error when its boundaries line up, instead of being
+    /// skipped. They line up when the frames from it on follow one another
+    /// to a record that passes its checks, to the end of the input, or to a
+    /// final frame the end of the input cuts short. Such a frame is often a
+    /// message defined differently from the built-in table (another
+    /// dialect, an older or newer definition), not damage.
+    ///
+    /// Frames returned with an error are counted in [`ReadStats::records`]
+    /// and [`ReadStats::bad_crc`]. When the boundaries do not line up, the
+    /// reader resynchronizes as [`Iterator::next`] does.
+    pub fn next_checked(&mut self) -> Option<(Record<'a>, Option<FrameError>)> {
+        self.step(true)
+    }
 
-    fn next(&mut self) -> Option<Record<'a>> {
+    fn step(&mut self, keep_bad: bool) -> Option<(Record<'a>, Option<FrameError>)> {
         loop {
             match try_record(&self.buf[self.pos..], &self.opts, self.prev_ts) {
                 Attempt::Ok(rec, used) => {
                     self.pos += used;
+                    self.cut = None;
                     self.prev_ts = Some(rec.timestamp_us);
                     self.stats.records += 1;
-                    return Some(rec);
+                    return Some((rec, None));
                 }
                 Attempt::Incomplete => {
                     let rest = (self.buf.len() - self.pos) as u64;
                     // A damaged length byte can make a record look longer
-                    // than the input: keep scanning past it.
+                    // than the input: keep scanning past it, and count it as
+                    // a truncated tail if no record follows.
                     if rest > (TIMESTAMP_LEN + 1) as u64 {
-                        self.pos += 1;
-                        self.stats.skipped_bytes += 1;
+                        self.cut.get_or_insert(self.stats);
+                        self.skip();
                         continue;
                     }
-                    self.stats.truncated_tail += rest;
+                    end_input(&mut self.stats, &mut self.cut, rest);
                     self.pos = self.buf.len();
                     return None;
                 }
                 Attempt::Invalid(e) => {
                     note_invalid(&mut self.stats, e);
-                    self.pos += 1;
-                    self.stats.skipped_bytes += 1;
+                    if let Some(
+                        e @ (FrameError::BadCrc { .. } | FrameError::PayloadTooLong { .. }),
+                    ) = e
+                    {
+                        if keep_bad {
+                            if let Some(rec) = self.lined_up() {
+                                self.pos += TIMESTAMP_LEN + rec.frame.len();
+                                self.cut = None;
+                                self.prev_ts = Some(rec.timestamp_us);
+                                self.stats.records += 1;
+                                return Some((rec, Some(e)));
+                            }
+                        }
+                    }
+                    self.skip();
                 }
             }
         }
+    }
+
+    fn skip(&mut self) {
+        self.pos += 1;
+        self.stats.skipped_bytes += 1;
+        // The position is now inside a frame of the chain, if any.
+        self.chain_end = 0;
+    }
+
+    /// The frame at the current position, if the frames from it on follow
+    /// one another to a record that passes its checks, to the end of the
+    /// input or to a final frame the end of the input cuts short, and its
+    /// timestamp is within the window of the previous record.
+    fn lined_up(&mut self) -> Option<Record<'a>> {
+        let buf = self.buf;
+        let at = |p: usize| FrameRef::parse_unchecked(buf.get(p + TIMESTAMP_LEN..)?).ok();
+        let frame = at(self.pos)?;
+        let ts = u64::from_be_bytes(buf[self.pos..self.pos + TIMESTAMP_LEN].try_into().ok()?);
+        if let Some(p) = self.prev_ts {
+            if ts.abs_diff(p) > self.opts.unverified_window_us {
+                return None;
+            }
+        }
+        if self.pos >= self.chain_end {
+            let mut p = self.pos + TIMESTAMP_LEN + frame.len();
+            loop {
+                match try_record(&buf[p..], &self.opts, None) {
+                    Attempt::Ok(..) | Attempt::Incomplete => break,
+                    Attempt::Invalid(_) => p += TIMESTAMP_LEN + at(p)?.len(),
+                }
+            }
+            self.chain_end = p;
+        }
+        Some(Record {
+            timestamp_us: ts,
+            frame,
+        })
+    }
+}
+
+impl<'a> Iterator for TlogSlice<'a> {
+    type Item = Record<'a>;
+
+    fn next(&mut self) -> Option<Record<'a>> {
+        self.step(false).map(|(rec, _)| rec)
     }
 }

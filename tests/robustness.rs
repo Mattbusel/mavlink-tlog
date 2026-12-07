@@ -131,10 +131,39 @@ fn garbage_between_records_is_skipped() {
 fn truncated_file() {
     let clean = sample();
     let (good, _) = all(&clean);
+    let last = clean.len() - offsets(&clean).last().unwrap();
     let cut = &clean[..clean.len() - 5];
     let (got, stats) = all(cut);
     assert_eq!(got.len(), good.len() - 1);
-    assert!(stats.truncated_tail + stats.skipped_bytes > 0);
+    // The whole cut record is a truncated tail, not damage.
+    assert_eq!(stats.truncated_tail, (last - 5) as u64);
+    assert_eq!(stats.skipped_bytes, 0);
+}
+
+/// A record whose length byte points past its end in the middle of the log
+/// is damage; a record cut by the end of the file is a truncated tail.
+#[test]
+fn damaged_length_then_truncated_file() {
+    let clean = sample();
+    let (good, _) = all(&clean);
+    let offs = offsets(&clean);
+    let mut bad = clean[..clean.len() - 5].to_vec();
+    bad[offs[700] + 9] = 0xFF;
+    let (got, stats) = all(&bad);
+    let mut expect = good.clone();
+    expect.pop();
+    expect.remove(700);
+    assert_eq!(got, expect);
+    assert_eq!(stats.skipped_bytes, (offs[701] - offs[700]) as u64);
+    assert_eq!(
+        stats.truncated_tail,
+        (clean.len() - offs[offs.len() - 1] - 5) as u64
+    );
+    for chunk in [1, 64, 100_000] {
+        let mut r = TlogReader::new(Trickle(&bad, chunk, 0));
+        assert_eq!(r.by_ref().count(), expect.len(), "chunk {chunk}");
+        assert_eq!(r.stats(), stats, "chunk {chunk}");
+    }
 }
 
 /// Hands out at most `n` bytes per read, to exercise refills mid-record.
@@ -218,6 +247,16 @@ fn random_input_never_panics() {
             }
             let st = s.stats();
             assert!(st.skipped_bytes + st.truncated_tail <= buf.len() as u64);
+            let mut s = TlogSlice::with_options(
+                &buf,
+                ReadOptions {
+                    crc: policy,
+                    ..ReadOptions::default()
+                },
+            );
+            while s.next_checked().is_some() {}
+            let st = s.stats();
+            assert!(st.skipped_bytes + st.truncated_tail <= buf.len() as u64);
         }
     }
 }
@@ -242,5 +281,78 @@ fn table_covers_messages_pymavlink_all_leaves_out() {
     ] {
         let info = message_info(id).unwrap_or_else(|| panic!("{name} missing"));
         assert_eq!((info.crc_extra, info.name), (crc_extra, name));
+    }
+}
+
+/// Records read with `next_checked`, with whether each failed its checks.
+fn checked(bytes: &[u8]) -> (Vec<(u64, Vec<u8>, bool)>, ReadStats) {
+    let mut s = TlogSlice::new(bytes);
+    let mut v = Vec::new();
+    while let Some((r, e)) = s.next_checked() {
+        v.push((r.timestamp_us, r.frame.as_bytes().to_vec(), e.is_some()));
+    }
+    (v, s.stats())
+}
+
+#[test]
+fn bad_crc_frames_that_line_up_are_kept() {
+    let clean = sample();
+    let (good, _) = all(&clean);
+    let offs = offsets(&clean);
+    let last = offs.len() - 1;
+    // One frame, then a run of three, then the last frame of the file.
+    for flipped in [vec![1], vec![700, 701, 702], vec![last]] {
+        let mut bad = clean.clone();
+        for &k in &flipped {
+            bad[offs[k] + 8 + 6] ^= 0x5A;
+        }
+        let (got, stats) = checked(&bad);
+        assert_eq!(got.len(), good.len(), "{flipped:?}");
+        for (k, ((ts, frame, failed), (good_ts, _))) in got.iter().zip(&good).enumerate() {
+            assert_eq!(ts, good_ts, "record {k}");
+            assert_eq!(frame[..], bad[offs[k] + 8..offs[k] + 8 + frame.len()]);
+            assert_eq!(*failed, flipped.contains(&k), "record {k}");
+        }
+        assert_eq!(stats.bad_crc, flipped.len() as u64);
+        assert_eq!(stats.skipped_bytes, 0);
+        assert_eq!(stats.records, good.len() as u64);
+        // The iterator still skips them.
+        assert_eq!(all(&bad).0.len(), good.len() - flipped.len());
+    }
+}
+
+#[test]
+fn bad_crc_frame_before_a_cut_final_frame_is_kept() {
+    let clean = sample();
+    let (good, _) = all(&clean);
+    let offs = offsets(&clean);
+    let mut bad = clean[..clean.len() - 5].to_vec();
+    bad[offs[offs.len() - 2] + 8 + 6] ^= 0x5A;
+    let (got, stats) = checked(&bad);
+    assert_eq!(got.len(), good.len() - 1);
+    assert!(got.last().unwrap().2);
+    assert_eq!(stats.bad_crc, 1);
+    assert_eq!(stats.skipped_bytes, 0);
+    assert_eq!(
+        stats.truncated_tail,
+        (clean.len() - offs[offs.len() - 1] - 5) as u64
+    );
+}
+
+#[test]
+fn damaged_length_is_still_skipped() {
+    let clean = sample();
+    let offs = offsets(&clean);
+    for k in [1usize, 50, 400, 700, 1000, 1400] {
+        let mut bad = clean.clone();
+        bad[offs[k] + 9] = 0xFF;
+        let (got, stats) = checked(&bad);
+        let want: Vec<_> = all(&bad)
+            .0
+            .into_iter()
+            .map(|(t, f)| (t, f, false))
+            .collect();
+        assert_eq!(got, want, "record {k}");
+        assert!(stats.skipped_bytes > 0, "record {k}");
     }
 }

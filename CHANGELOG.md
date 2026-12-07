@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- Fix: a final record cut short by the end of the input is now counted in
+  `ReadStats::truncated_tail` in full, as documented, instead of in
+  `skipped_bytes` except for its last 9 bytes. Both `TlogSlice` and
+  `TlogReader`. A damaged length byte in the middle of the log is still
+  skipped bytes. As a result, `FlightReport` no longer calls a log that is
+  only cut short `Damaged`; its report still says the log may be cut short.
+- `TlogSlice::next_checked`: like `next`, but a frame that fails its
+  checksum (or is longer than its message allows) is returned with that
+  error when its boundaries line up: the frames from it on follow one
+  another to a record that passes its checks, to the end of the input, or
+  to a final frame the end cuts short. Such a frame is often a message
+  defined differently from the built-in table, not damage. When the
+  boundaries do not line up, the reader resynchronizes as before. Additive;
+  `next` is unchanged.
+
 ## 0.1.5 (2026-11-22)
 
 New feature, additive; nothing existing changed.
