@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 
 use crate::frame::FrameRef;
 use crate::tlog::{
-    note_invalid, try_record, Attempt, ReadOptions, ReadStats, Record, TIMESTAMP_LEN,
+    end_input, note_invalid, try_record, Attempt, ReadOptions, ReadStats, Record, TIMESTAMP_LEN,
 };
 
 const CHUNK: usize = 64 * 1024;
@@ -49,6 +49,8 @@ pub struct TlogReader<R> {
     opts: ReadOptions,
     prev_ts: Option<u64>,
     stats: ReadStats,
+    /// Stats at the first incomplete frame since the last record.
+    cut: Option<ReadStats>,
 }
 
 impl<R: Read> TlogReader<R> {
@@ -68,6 +70,7 @@ impl<R: Read> TlogReader<R> {
             opts,
             prev_ts: None,
             stats: ReadStats::default(),
+            cut: None,
         }
     }
 
@@ -178,11 +181,12 @@ impl<R: Read> TlogReader<R> {
                     }
                     let rest = self.buf.len() - self.start;
                     if rest > TIMESTAMP_LEN + 1 {
+                        self.cut.get_or_insert(self.stats);
                         self.start += 1;
                         self.stats.skipped_bytes += 1;
                         continue;
                     }
-                    self.stats.truncated_tail += rest as u64;
+                    end_input(&mut self.stats, &mut self.cut, rest as u64);
                     self.start = self.buf.len();
                     return Ok(None);
                 }
@@ -194,6 +198,7 @@ impl<R: Read> TlogReader<R> {
             }
         };
         self.start = at + used;
+        self.cut = None;
         self.prev_ts = Some(ts);
         self.stats.records += 1;
         let frame = FrameRef::from_bytes_unchecked(&self.buf[at + TIMESTAMP_LEN..at + used]);

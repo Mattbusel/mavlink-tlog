@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Fix: a final record cut short by the end of the input is now counted in
+  `ReadStats::truncated_tail` in full, as documented, instead of in
+  `skipped_bytes` except for its last 9 bytes. Both `TlogSlice` and
+  `TlogReader`. A damaged length byte in the middle of the log is still
+  skipped bytes. As a result, `FlightReport` no longer calls a log that is
+  only cut short `Damaged`; its report still says the log may be cut short.
+
 ## 0.1.5 (2026-11-22)
 
 New feature, additive; nothing existing changed.

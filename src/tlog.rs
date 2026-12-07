@@ -96,6 +96,19 @@ pub(crate) fn try_record<'a>(
     )
 }
 
+/// Ends the input. `cut` holds the stats from the first incomplete frame
+/// since the last record: when it is set, every byte from that frame on is a
+/// truncated tail, not damage.
+pub(crate) fn end_input(stats: &mut ReadStats, cut: &mut Option<ReadStats>, rest: u64) {
+    if let Some(at_cut) = cut.take() {
+        let tail = stats.skipped_bytes - at_cut.skipped_bytes + rest;
+        *stats = at_cut;
+        stats.truncated_tail += tail;
+    } else {
+        stats.truncated_tail += rest;
+    }
+}
+
 pub(crate) fn note_invalid(stats: &mut ReadStats, e: Option<FrameError>) {
     match e {
         Some(FrameError::BadCrc { .. }) | Some(FrameError::PayloadTooLong { .. }) => {
@@ -127,6 +140,8 @@ pub struct TlogSlice<'a> {
     opts: ReadOptions,
     prev_ts: Option<u64>,
     stats: ReadStats,
+    /// Stats at the first incomplete frame since the last record.
+    cut: Option<ReadStats>,
 }
 
 impl<'a> TlogSlice<'a> {
@@ -143,6 +158,7 @@ impl<'a> TlogSlice<'a> {
             opts,
             prev_ts: None,
             stats: ReadStats::default(),
+            cut: None,
         }
     }
 
@@ -165,6 +181,7 @@ impl<'a> Iterator for TlogSlice<'a> {
             match try_record(&self.buf[self.pos..], &self.opts, self.prev_ts) {
                 Attempt::Ok(rec, used) => {
                     self.pos += used;
+                    self.cut = None;
                     self.prev_ts = Some(rec.timestamp_us);
                     self.stats.records += 1;
                     return Some(rec);
@@ -172,13 +189,15 @@ impl<'a> Iterator for TlogSlice<'a> {
                 Attempt::Incomplete => {
                     let rest = (self.buf.len() - self.pos) as u64;
                     // A damaged length byte can make a record look longer
-                    // than the input: keep scanning past it.
+                    // than the input: keep scanning past it, and count it as
+                    // a truncated tail if no record follows.
                     if rest > (TIMESTAMP_LEN + 1) as u64 {
+                        self.cut.get_or_insert(self.stats);
                         self.pos += 1;
                         self.stats.skipped_bytes += 1;
                         continue;
                     }
-                    self.stats.truncated_tail += rest;
+                    end_input(&mut self.stats, &mut self.cut, rest);
                     self.pos = self.buf.len();
                     return None;
                 }

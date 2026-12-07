@@ -131,10 +131,39 @@ fn garbage_between_records_is_skipped() {
 fn truncated_file() {
     let clean = sample();
     let (good, _) = all(&clean);
+    let last = clean.len() - offsets(&clean).last().unwrap();
     let cut = &clean[..clean.len() - 5];
     let (got, stats) = all(cut);
     assert_eq!(got.len(), good.len() - 1);
-    assert!(stats.truncated_tail + stats.skipped_bytes > 0);
+    // The whole cut record is a truncated tail, not damage.
+    assert_eq!(stats.truncated_tail, (last - 5) as u64);
+    assert_eq!(stats.skipped_bytes, 0);
+}
+
+/// A record whose length byte points past its end in the middle of the log
+/// is damage; a record cut by the end of the file is a truncated tail.
+#[test]
+fn damaged_length_then_truncated_file() {
+    let clean = sample();
+    let (good, _) = all(&clean);
+    let offs = offsets(&clean);
+    let mut bad = clean[..clean.len() - 5].to_vec();
+    bad[offs[700] + 9] = 0xFF;
+    let (got, stats) = all(&bad);
+    let mut expect = good.clone();
+    expect.pop();
+    expect.remove(700);
+    assert_eq!(got, expect);
+    assert_eq!(stats.skipped_bytes, (offs[701] - offs[700]) as u64);
+    assert_eq!(
+        stats.truncated_tail,
+        (clean.len() - offs[offs.len() - 1] - 5) as u64
+    );
+    for chunk in [1, 64, 100_000] {
+        let mut r = TlogReader::new(Trickle(&bad, chunk, 0));
+        assert_eq!(r.by_ref().count(), expect.len(), "chunk {chunk}");
+        assert_eq!(r.stats(), stats, "chunk {chunk}");
+    }
 }
 
 /// Hands out at most `n` bytes per read, to exercise refills mid-record.
